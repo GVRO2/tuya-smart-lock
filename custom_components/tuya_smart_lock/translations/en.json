@@ -16,6 +16,18 @@
         "data": {
           "device_id": "Device"
         }
+      },
+      "options": {
+        "title": "Security and Verification Options",
+        "description": "Configure security settings and state verification for the lock.",
+        "data": {
+          "enable_unlock": "Enable Unlock",
+          "enable_lock": "Enable Lock",
+          "post_command_verify_delay": "Post-Command Verify Delay (seconds)",
+          "fail_closed_remote_unlock": "Fail-Closed Remote Unlock",
+          "state_verification_required": "Require State Verification",
+          "raise_on_unverified_command": "Raise Error on Unverified Command"
+        }
       }
     },
     "error": {
