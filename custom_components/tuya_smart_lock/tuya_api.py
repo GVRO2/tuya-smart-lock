@@ -12,9 +12,11 @@ from .const import (
     API_REGIONS,
     DOOR_OPERATE_ENDPOINT,
     LOCK_CATEGORIES,
+    LockVerificationResult,
     REMOTE_UNLOCKS_ENDPOINT,
     STATUS_ENDPOINT,
     TICKET_ENDPOINT,
+    normalize_lock_state,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -59,6 +61,8 @@ class TuyaCloudApi:
             "sign_method": "HMAC-SHA256",
             "secret": self._access_secret,
         }
+        # Note: Tuya endpoint requires 'secret' header for token acquisition.
+        # Never log this header or expose it in error messages.
 
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers) as resp:
@@ -104,10 +108,22 @@ class TuyaCloudApi:
         async with aiohttp.ClientSession() as session:
             if method == "GET":
                 async with session.get(url, headers=headers) as resp:
-                    return await resp.json()
+                    result = await resp.json()
             else:
                 async with session.post(url, headers=headers, data=body_str) as resp:
-                    return await resp.json()
+                    result = await resp.json()
+
+        # Log errors with sanitized information (no secrets)
+        if not result.get("success"):
+            _LOGGER.error(
+                "Tuya API request failed: %s %s - Error code: %s, Message: %s",
+                method,
+                path,
+                result.get("code", "unknown"),
+                result.get("msg", "unknown error")
+            )
+
+        return result
 
     async def async_test_credentials(self) -> bool:
         """Test if the credentials are valid."""
@@ -148,14 +164,32 @@ class TuyaCloudApi:
 
         return devices
 
-    async def async_check_remote_unlock(self, device_id: str) -> bool:
-        """Check if remote unlock without password is enabled."""
+    async def async_check_remote_unlock(self, device_id: str, fail_closed: bool = True) -> bool:
+        """Check if remote unlock without password is enabled.
+        
+        Args:
+            device_id: The device ID to check.
+            fail_closed: If True, return False when API check fails (fail-closed).
+                        If False, return True when API check fails (fail-open for backward compat).
+        
+        Returns:
+            True if remote unlock is enabled, False if disabled or check failed (when fail_closed=True).
+        """
         path = REMOTE_UNLOCKS_ENDPOINT.format(device_id=device_id)
-        resp = await self._request("GET", path)
+        try:
+            resp = await self._request("GET", path)
+        except Exception as err:
+            _LOGGER.warning("Remote unlock check failed for device %s: %s", device_id, str(err))
+            return not fail_closed
 
         if not resp.get("success"):
-            _LOGGER.warning("Could not check remote unlock status: %s", resp.get("msg"))
-            return True  # Assume enabled if we can't check
+            _LOGGER.warning(
+                "Could not check remote unlock status for device %s: %s (code: %s)",
+                device_id,
+                resp.get("msg"),
+                resp.get("code", "unknown")
+            )
+            return not fail_closed
 
         for unlock_type in resp.get("result", []):
             if unlock_type.get("remote_unlock_type") == "remoteUnlockWithoutPwd":
@@ -219,17 +253,173 @@ class TuyaCloudApi:
         _LOGGER.info("Door %s locked successfully", device_id)
         return True
 
-    async def async_get_lock_state(self, device_id: str) -> bool | None:
-        """Get lock_motor_state. Returns True if unlocked, False if locked, None on error."""
+    async def async_get_status_map(self, device_id: str) -> dict:
+        """Get full device status as a code->value map.
+        
+        Returns:
+            Dictionary mapping status codes to values. Empty dict on error.
+        """
         path = STATUS_ENDPOINT.format(device_id=device_id)
         resp = await self._request("GET", path)
 
         if not resp.get("success"):
-            _LOGGER.error("Failed to get status: %s", resp.get("msg"))
-            return None
+            _LOGGER.error("Failed to get status for device %s", device_id)
+            return {}
 
+        status_map = {}
         for dp in resp.get("result", []):
-            if dp["code"] == "lock_motor_state":
-                return dp["value"]
+            status_map[dp["code"]] = dp["value"]
 
-        return None
+        return status_map
+
+    async def async_get_lock_state(self, device_id: str) -> bool | None:
+        """Get lock_motor_state.
+        
+        Returns:
+            True if unlocked, False if locked, None if unknown/unverified.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        
+        if "lock_motor_state" not in status_map:
+            _LOGGER.warning("lock_motor_state not found in device %s status", device_id)
+            return None
+        
+        return status_map["lock_motor_state"]
+
+    async def async_get_verified_lock_state(self, device_id: str, status_map: dict | None = None) -> LockVerificationResult:
+        """Get verified lock state with proper normalization.
+        
+        This method checks for lock_motor_state and returns a LockVerificationResult.
+        If lock_motor_state is not exposed by Tuya, returns unknown state with
+        supported=False.
+        
+        Args:
+            device_id: The device ID to check
+            status_map: Optional status map to avoid redundant API request
+            
+        Returns:
+            LockVerificationResult with state, is_locked, supported, source, raw_value, reason
+        """
+        if status_map is None:
+            status_map = await self.async_get_status_map(device_id)
+        
+        if "lock_motor_state" not in status_map:
+            _LOGGER.warning(
+                "lock_motor_state not exposed by device %s - state verification not supported",
+                self._mask_device_id(device_id)
+            )
+            return LockVerificationResult(
+                state="unknown",
+                is_locked=None,
+                supported=False,
+                source=None,
+                raw_value=None,
+                reason="state_not_exposed_by_tuya",
+            )
+        
+        raw_value = status_map["lock_motor_state"]
+        normalized = normalize_lock_state(raw_value)
+        
+        _LOGGER.debug(
+            "Device %s lock state: %s (raw: %s, source: %s)",
+            self._mask_device_id(device_id),
+            normalized.state,
+            raw_value,
+            normalized.source,
+        )
+        
+        return normalized
+
+    def _mask_device_id(self, device_id: str) -> str:
+        """Mask device ID for safe logging.
+        
+        Args:
+            device_id: Full device ID
+            
+        Returns:
+            Masked device ID (first 4 and last 4 characters)
+        """
+        if len(device_id) < 8:
+            return "***"
+        return f"{device_id[:4]}...{device_id[-4:]}"
+
+    async def async_get_battery_state(self, device_id: str) -> int | None:
+        """Get battery state percentage.
+        
+        Returns:
+            Battery percentage (0-100) or None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("battery_state")
+
+    async def async_get_alarm_lock(self, device_id: str) -> bool | None:
+        """Get alarm lock status.
+        
+        Returns:
+            True if alarm is active, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("alarm_lock")
+
+    async def async_get_reverse_lock(self, device_id: str) -> bool | None:
+        """Get reverse lock status.
+        
+        Returns:
+            True if reverse lock is active, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("reverse_lock")
+
+    async def async_get_doorbell(self, device_id: str) -> bool | None:
+        """Get doorbell status.
+        
+        Returns:
+            True if doorbell was pressed, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("doorbell")
+
+    async def async_get_hijack(self, device_id: str) -> bool | None:
+        """Get hijack alarm status.
+        
+        Returns:
+            True if hijack alarm is active, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("hijack")
+
+    async def async_get_unlock_fingerprint(self, device_id: str) -> bool | None:
+        """Get last unlock by fingerprint status.
+        
+        Returns:
+            True if last unlock was by fingerprint, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("unlock_fingerprint")
+
+    async def async_get_unlock_password(self, device_id: str) -> bool | None:
+        """Get last unlock by password status.
+        
+        Returns:
+            True if last unlock was by password, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("unlock_password")
+
+    async def async_get_unlock_card(self, device_id: str) -> bool | None:
+        """Get last unlock by card status.
+        
+        Returns:
+            True if last unlock was by card, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("unlock_card")
+
+    async def async_get_unlock_app(self, device_id: str) -> bool | None:
+        """Get last unlock by app status.
+        
+        Returns:
+            True if last unlock was by app, False if not, None if not available.
+        """
+        status_map = await self.async_get_status_map(device_id)
+        return status_map.get("unlock_app")
